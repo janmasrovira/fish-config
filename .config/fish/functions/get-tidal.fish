@@ -52,6 +52,10 @@ function get-tidal -d "Choose a Tidal audio format, download, and import into be
 
     beet import "$tmpdir"
     set rc $status
+    if test $rc -ne 0
+        echo "get-tidal: beets import failed (exit $rc). Remaining files kept in $tmpdir" >&2
+        return $rc
+    end
     rm -rf "$tmpdir"
     return $rc
 end
