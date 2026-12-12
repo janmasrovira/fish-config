@@ -30,6 +30,7 @@ function get-tidal -d "Choose a Tidal audio format, download, and import into be
             echo "get-tidal: 'sshfs' not found in PATH" >&2
             return 1
         end
+        mkdir -p ~/music-beets; or return 1
         sshfs bee:/mnt/big-storage/music ~/music-beets
         or begin
             echo "get-tidal: sshfs mount failed" >&2
