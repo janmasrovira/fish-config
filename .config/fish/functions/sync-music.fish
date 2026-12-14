@@ -7,7 +7,8 @@ Sync the music library on Bee to 13t and/or tab-s9. One or both targets
 are picked interactively with fzf. By default, rsync is first run with
 --dry-run; after reviewing its output, you can approve the real sync.
 
-The selected devices must have sshd and rsync available in Termux.'
+The selected devices must have sshd and rsync available in Termux.
+A successful real sync stops the SSH listener on the 13T.'
 end
 
 # Match record-screen's fzf controls: start in j/k navigation mode, use
@@ -24,7 +25,7 @@ end
 function __sync_music_destination --argument-names target
     switch $target
         case 13t
-            echo 'jan@13t:/storage/emulated/0/Music/'
+            echo '13t:/storage/emulated/0/Music/'
         case tab-s9
             echo 'jan@tab-s9:/storage/6634-3264/Music/'
         case '*'
@@ -33,7 +34,7 @@ function __sync_music_destination --argument-names target
 end
 
 function __sync_music_bee_ssh_args
-    printf '%s\n' -F /dev/null -o BatchMode=yes -o ConnectTimeout=8
+    printf '%s\n' -o BatchMode=yes -o ConnectTimeout=8
 end
 
 function __sync_music_device_ssh_args
@@ -173,6 +174,20 @@ function __sync_music_on_bee --argument-names dry_run
         if not command ssh (__sync_music_bee_ssh_args) bee $remote_command
             echo "sync-music: rsync failed for $target" >&2
             set failed 1
+        else if test "$dry_run" = no; and test "$target" = 13t
+            set -l stop_ssh 'pkill -F "$PREFIX/var/run/sshd.pid" -x sshd'
+            set -l stop_command (string join -- ' ' (string escape -- ssh $device_ssh_args $target $stop_ssh))
+            if command ssh (__sync_music_bee_ssh_args) bee $stop_command
+                set -l message "SSH listener stopped on $target."
+                if isatty stdout
+                    printf '\e[1;32m✓ %s\e[0m\n' "$message"
+                else
+                    echo "$message"
+                end
+            else
+                echo "sync-music: synced $target but could not confirm SSH shutdown" >&2
+                set failed 1
+            end
         end
     end
 
