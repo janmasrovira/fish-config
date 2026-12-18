@@ -12,33 +12,31 @@ function __record_screen_navargs
     printf '%s\n' $args
 end
 
-function record-screen --description 'Record the screen with ffmpeg (interactive)'
-    for cmd in ffmpeg fzf pactl xrandr
+function record-screen --description 'Record the screen or audio only with ffmpeg (interactive)'
+    for cmd in ffmpeg fzf pactl
         if not type -q $cmd
             echo "record-screen: '$cmd' not found in PATH" >&2
             return 1
         end
     end
-    if test -z "$DISPLAY"
-        echo "DISPLAY is not set; this only supports X11" >&2
-        return 1
+    set -l outputs
+    if test -n "$DISPLAY"; and type -q xrandr
+        set outputs (xrandr --query)
     end
 
     # --- pick the monitor (fzf, single) ---
     # Collect connected outputs as "Xoffset\tname\tWxH+X+Y", sorted left to
     # right by X offset so we can tag each with its physical position.
     set -l rows
-    for line in (xrandr --query | string match -r '^\S+ connected.*\d+x\d+\+\d+\+\d+.*')
+    for line in (printf '%s\n' $outputs | string match -r '^\S+ connected.*\d+x\d+\+\d+\+\d+.*')
         set -l name (string split -f1 ' ' $line)
         set -l geom (string match -r '\d+x\d+\+\d+\+\d+' $line)
         set -l xoff (string match -rg '^\d+x\d+\+(\d+)\+' -- $geom)
         set -a rows (printf '%s\t%s\t%s' $xoff $name $geom)
     end
-    if test (count $rows) -eq 0
-        echo "No connected monitors found" >&2
-        return 1
+    if set -q rows[1]
+        set rows (printf '%s\n' $rows | sort -n)
     end
-    set rows (printf '%s\n' $rows | sort -n)
 
     # Each line is "label\tWxH+X+Y"; fzf shows the label, we parse the geom.
     set -l n (count $rows)
@@ -65,16 +63,20 @@ function record-screen --description 'Record the screen with ffmpeg (interactive
         end
         set -a monlines (printf '%s\t%s' $name $geom)
     end
-    set -l screen (xrandr --query | string match -rg 'current (\d+) x (\d+)')
-    set -a monlines (printf 'All monitors\t%sx%s+0+0' $screen[1] $screen[2])
-    # Sentinel row: draw a rectangle with slop and record just that region.
-    set -a monlines (printf 'Select region (draw rectangle)…\t__REGION__')
+    set -l g __AUDIO__
+    if set -q monlines[1]
+        set -l screen (printf '%s\n' $outputs | string match -rg 'current (\d+) x (\d+)')
+        set -a monlines (printf 'All monitors\t%sx%s+0+0' $screen[1] $screen[2])
+        # Sentinel row: draw a rectangle with slop and record just that region.
+        set -a monlines (printf 'Select region (draw rectangle)…\t__REGION__')
 
-    set -l pick (printf '%s\n' $monlines \
-        | fzf --delimiter \t --with-nth 1 --height 40% \
-            --header 'j/k: move · Tab: filter/nav · Enter: confirm' \
-            (__record_screen_navargs monitor j k)); or return 1
-    set -l g (string split -f2 \t -- $pick)
+        set -a monlines (printf 'Audio only (no screen)\t__AUDIO__')
+        set -l pick (printf '%s\n' $monlines \
+            | fzf --delimiter \t --with-nth 1 --height 40% \
+                --header 'j/k: move · Tab: filter/nav · Enter: confirm' \
+                (__record_screen_navargs monitor j k)); or return 1
+        set g (string split -f2 \t -- $pick)
+    end
 
     # Region: query a rectangle interactively, then fall through to the same
     # geometry parsing as the monitor case.
@@ -90,17 +92,29 @@ function record-screen --description 'Record the screen with ffmpeg (interactive
         set -l rest (string replace -r '^\d+x\d+' '' -- $g)
         set g (math "$rw - $rw % 2")x(math "$rh - $rh % 2")$rest
     end
-    set -l size (string match -rg '^(\d+x\d+)' -- $g)
-    set -l offset (string replace -r '^\d+x\d+\+' '' -- $g | string replace '+' ',')
-
-    # --- frame rate (fixed; x11grab tops out around 30 at 1440p+) ---
-    set -l fps 30
+    set -l vin
+    set -l vmap
+    set -l venc
+    set -l first_audio 0
+    set -l extension opus
+    set -l description 'audio only'
+    if test "$g" != __AUDIO__
+        set -l size (string match -rg '^(\d+x\d+)' -- $g)
+        set -l offset (string replace -r '^\d+x\d+\+' '' -- $g | string replace '+' ',')
+        set -l fps 30
+        set vin -f x11grab -framerate $fps -video_size $size -i $DISPLAY+$offset
+        set vmap -map 0:v
+        set venc -c:v libx264 -g (math "$fps * 2")
+        set first_audio 1
+        set extension mkv
+        set description "$size at $fps fps"
+    end
 
     # --- pick audio inputs (fzf, multi) ---
     # Every source PulseAudio/PipeWire knows about — the same set pavucontrol
     # shows: real inputs (mics, webcams) plus the .monitor of each output
     # (desktop/PC audio). The default mic and PC audio are highlighted and
-    # pre-selected; Tab toggles, Enter confirms, Esc selects none. Multiple
+    # pre-selected; Space toggles, Enter confirms, Esc selects none. Multiple
     # inputs are mixed down to a single track.
     set -l defsink (pactl get-default-sink)".monitor"
     set -l defsrc (pactl get-default-source)
@@ -136,32 +150,30 @@ function record-screen --description 'Record the screen with ffmpeg (interactive
     set -l picks (printf '%s\n' $srclines | fzf $fzf_args | string split -f1 \t)
 
     set -l ain
+    set -l labels
+    set -l index $first_audio
     for p in $picks
         set -a ain -f pulse -i $p
+        set -a labels "[$index:a]"
+        set index (math $index + 1)
     end
 
     # --- assemble filter graph, stream maps, and encoders ---
-    # Always H.264 (software libx264) + Opus. A keyframe every ~2s keeps
-    # seeking responsive. Audio inputs are ffmpeg inputs 1..N (input 0 is
-    # the x11grab video).
-    set -l gop (math "round($fps * 2)")
-    set -l venc -c:v libx264 -g $gop
-    set -l vmap -map 0:v
     set -l graph
 
     set -l aenc
     set -l amap
     switch (count $picks)
         case 0
+            if test "$g" = __AUDIO__
+                echo "No audio sources selected. Recording cancelled." >&2
+                return 1
+            end
             set aenc -an
         case 1
             set aenc -c:a libopus -b:a 128k
-            set amap -map 1:a
+            set amap -map $first_audio:a
         case '*'
-            set -l labels
-            for i in (seq (count $picks))
-                set -a labels "[$i:a]"
-            end
             set -a graph (string join '' $labels)"amix=inputs="(count $picks)":duration=longest[a]"
             set aenc -c:a libopus -b:a 128k
             set amap -map '[a]'
@@ -173,7 +185,7 @@ function record-screen --description 'Record the screen with ffmpeg (interactive
     end
 
     # --- output file ---
-    set -l default_out ~/Videos/recording-(date +%Y%m%d-%H%M%S).mkv
+    set -l default_out ~/Videos/recording-(date +%Y%m%d-%H%M%S).$extension
     echo "Output file (relative paths go under ~/Videos)"
     read -l -P "Output file [$default_out]: " out
     if test -z "$out"
@@ -187,12 +199,12 @@ function record-screen --description 'Record the screen with ffmpeg (interactive
     mkdir -p (dirname $out)
 
     echo
-    echo "Recording $size at $fps fps -> $out"
+    echo "Recording $description -> $out"
     echo "Press q to stop (Ctrl-C may leave the file unfinalized)."
     echo
 
     ffmpeg \
-        -f x11grab -framerate $fps -video_size $size -i $DISPLAY+$offset \
+        $vin \
         $ain \
         $fc \
         $vmap $venc \
